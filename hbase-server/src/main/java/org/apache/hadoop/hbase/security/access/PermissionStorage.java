@@ -17,7 +17,6 @@
  */
 package org.apache.hadoop.hbase.security.access;
 
-import com.google.errorprone.annotations.RestrictedApi;
 import java.io.ByteArrayInputStream;
 import java.io.DataInput;
 import java.io.DataInputStream;
@@ -25,12 +24,13 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -38,8 +38,6 @@ import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.AuthUtil;
-import org.apache.hadoop.hbase.Cell;
-import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.ExtendedCell;
 import org.apache.hadoop.hbase.NamespaceDescriptor;
 import org.apache.hadoop.hbase.PrivateCellUtil;
@@ -49,6 +47,7 @@ import org.apache.hadoop.hbase.TagType;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Get;
+import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
@@ -56,10 +55,10 @@ import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.exceptions.DeserializationException;
-import org.apache.hadoop.hbase.regionserver.InternalScanner;
 import org.apache.hadoop.hbase.regionserver.Region;
 import org.apache.hadoop.hbase.security.User;
 import org.apache.hadoop.hbase.util.Bytes;
+import org.apache.hadoop.hbase.util.Pair;
 import org.apache.hadoop.io.Text;
 import org.apache.hadoop.io.Writable;
 import org.apache.hadoop.io.WritableFactories;
@@ -197,6 +196,32 @@ public final class PermissionStorage {
     return actionCodes;
   }
 
+  private static Pair<Put, AclSnapshot.EntryUpdate> toPut(UserPermission userPerm, long ts) {
+    Permission perm = userPerm.getPermission();
+    Put put = new Put(userPermissionRowKey(perm), ts);
+    byte[] qual = userPermissionKey(userPerm);
+    byte[] value = getActionCodes(perm);
+    put.addColumn(ACL_LIST_FAMILY, qual, value);
+    if (LOG.isDebugEnabled()) {
+      LOG.debug("Writing permission with rowKey " + Bytes.toString(put.getRow()) + " "
+        + Bytes.toString(qual) + ": " + Bytes.toStringBinary(value));
+    }
+    return Pair.newPair(put, AclSnapshot.EntryUpdate.update(put.getRow(),
+      new UserPermission(userPerm.getUser(), userPerm.getPermission()), ts));
+  }
+
+  private static Pair<Delete, AclSnapshot.EntryUpdate> toDelete(UserPermission userPerm, long ts) {
+    Delete d = new Delete(userPermissionRowKey(userPerm.getPermission()));
+    byte[] qual = userPermissionKey(userPerm);
+    d.addColumns(ACL_LIST_FAMILY, qual);
+    if (LOG.isDebugEnabled()) {
+      LOG.debug("Removing permission with rowKey " + Bytes.toString(d.getRow()) + " "
+        + Bytes.toString(qual));
+    }
+    return Pair.newPair(d,
+      AclSnapshot.EntryUpdate.delete(d.getRow(), Collections.singletonList(userPerm), ts));
+  }
+
   private static void put(Table aclTable, UserPermission userPerm) throws IOException {
     Permission perm = userPerm.getPermission();
     Put put = new Put(userPermissionRowKey(perm));
@@ -252,6 +277,140 @@ public final class PermissionStorage {
     } else {
       validateUserOrGroupName(user, msg -> String.format(msg, "user", user));
     }
+  }
+
+  /**
+   * Build the {@code Put} instance for a new user permission grant, which will be put into the acl
+   * table.
+   * <p>
+   * The caller must make sure that the {@code userPerm} is valid, since this is called inside a
+   * procedure which has already passed the failure point, which means we will retry forever when
+   * hitting an exception, so an invalid {@code userPerm} will cause the procedure to hang forever.
+   * @param userPerm                 the details of the permission to be granted
+   * @param mergeExistingPermissions whether to merge the {@code userPerm} with existing entry if
+   *                                 exists
+   * @param ts                       timestamp for the generated mutation
+   * @return the mutation to be added to acl table, and the entry update to be applied to acl
+   *         snapshot.
+   */
+  public static Pair<Put, AclSnapshot.EntryUpdate> genAddUserPermission(Connection conn,
+    UserPermission userPerm, boolean mergeExistingPermissions, long ts) throws IOException {
+    UserPermission toAdd;
+    if (mergeExistingPermissions) {
+      UserPermission oldUserPerm;
+      try (Table aclTable = conn.getTable(ACL_TABLE_NAME)) {
+        oldUserPerm = getUserPermission(aclTable, userPerm);
+        if (oldUserPerm == null || ArrayUtils.isEmpty(oldUserPerm.getPermission().getActions())) {
+          toAdd = userPerm;
+        } else {
+          Set<Permission.Action> actionSet = new TreeSet<>();
+          actionSet.addAll(Arrays.asList(oldUserPerm.getPermission().getActions()));
+          actionSet.addAll(Arrays.asList(userPerm.getPermission().getActions()));
+          oldUserPerm.getPermission().setActions(actionSet.toArray(Permission.Action[]::new));
+          toAdd = oldUserPerm;
+        }
+      }
+    } else {
+      toAdd = userPerm;
+    }
+    return toPut(toAdd, ts);
+  }
+
+  /**
+   * Generate the {@code Put} or {@code Delete} instance when removing a previously granted
+   * permission from the stored access control lists.
+   * <p>
+   * The {@link TablePermission} being removed must exactly match what is stored -- no wildcard
+   * matching is attempted. Ie, if user "bob" has been granted "READ" access to the "data" table,
+   * but only to column family plus qualifier "info:colA", then trying to call this method with only
+   * user "bob" and the table name "data" (but without specifying the column qualifier "info:colA")
+   * will have no effect.
+   * <p>
+   * Passing an {@code userPerm} with empty actions means revoke all the permissions.
+   * <p>
+   * The caller must make sure that the {@code userPerm} is valid, since this is called inside a
+   * procedure which has already passed the failure point, which means we will retry forever when
+   * hitting an exception, so an invalid {@code userPerm} will cause the procedure to hang forever.
+   * @param conf     the configuration
+   * @param userPerm the details of the permission to be revoked
+   * @param ts       the timestamp to stamp the write with, the master assigns monotonically
+   *                 increasing timestamps so the cell timestamps carry the write order
+   * @param table    acl table
+   * @throws IOException if there is an error accessing the metadata table
+   * @return @return A {@code Put} or {@code Delete} instance for writing to acl table
+   */
+  public static Pair<? extends Mutation, AclSnapshot.EntryUpdate>
+    genRemoveUserPermission(Connection conn, UserPermission userPerm, long ts) throws IOException {
+    Permission perm = userPerm.getPermission();
+    if (ArrayUtils.isEmpty(perm.getActions())) {
+      return toDelete(userPerm, ts);
+    }
+    UserPermission oldUserPerm;
+    try (Table aclTable = conn.getTable(ACL_TABLE_NAME)) {
+      oldUserPerm = getUserPermission(aclTable, userPerm);
+    }
+    if (oldUserPerm == null) {
+      // nothing to revoke
+      return null;
+    }
+    Permission oldPerm = oldUserPerm.getPermission();
+    Set<Permission.Action> remainingActions = new TreeSet<>();
+    if (!ArrayUtils.isEmpty(oldPerm.getActions())) {
+      remainingActions.addAll(Arrays.asList(oldPerm.getActions()));
+    }
+    for (Permission.Action action : perm.getActions()) {
+      remainingActions.remove(action);
+    }
+    if (remainingActions.isEmpty()) {
+      return toDelete(userPerm, ts);
+    } else {
+      oldPerm.setActions(remainingActions.toArray(Permission.Action[]::new));
+      return toPut(oldUserPerm, ts);
+    }
+  }
+
+  public static Pair<Delete, AclSnapshot.EntryUpdate> genRemoveTablePermissions(TableName tableName,
+    long ts) {
+    if (LOG.isDebugEnabled()) {
+      LOG.debug("Removing permissions of removed table " + tableName);
+    }
+    byte[] entry = toTableEntryName(tableName);
+    return Pair.newPair(new Delete(tableName.getName(), ts).addFamily(ACL_LIST_FAMILY),
+      AclSnapshot.EntryUpdate.delete(entry, ts));
+  }
+
+  public static Pair<Delete, AclSnapshot.EntryUpdate> genRemoveTableFamiliesPermissions(
+    Connection conn, TableName tableName, Set<byte[]> families, long ts) throws IOException {
+    if (LOG.isDebugEnabled()) {
+      LOG.debug("Removing permissions of removed families {} from table {}",
+        families.stream().map(Bytes::toStringBinary).collect(Collectors.joining(", ")), tableName);
+    }
+    List<UserPermission> perms = getTablePermissions(conn, tableName);
+    Delete d = new Delete(tableName.getName(), ts);
+    List<UserPermission> toRemove = new ArrayList<>();
+    for (UserPermission perm : perms) {
+      Permission permission = perm.getPermission();
+      if (permission instanceof TablePermission) {
+        byte[] family = ((TablePermission) permission).getFamily();
+        if (family != null && families.contains(family)) {
+          d.addColumns(ACL_LIST_FAMILY, userPermissionKey(perm));
+          toRemove.add(perm);
+        }
+      }
+    }
+    return toRemove.isEmpty()
+      ? null
+      : Pair.newPair(d, AclSnapshot.EntryUpdate.delete(d.getRow(), toRemove, ts));
+  }
+
+  public static Pair<Delete, AclSnapshot.EntryUpdate>
+    genRemoveNamespacePermissions(String namespace, long ts) {
+    if (LOG.isDebugEnabled()) {
+      LOG.debug("Removing permissions of removed namespace {}", namespace);
+    }
+    byte[] entry = toNamespaceEntry(namespace);
+    return Pair.newPair(new Delete(entry, ts).addFamily(ACL_LIST_FAMILY),
+      AclSnapshot.EntryUpdate.delete(entry, ts));
   }
 
   /**
@@ -446,88 +605,37 @@ public final class PermissionStorage {
     return ACL_TABLE_NAME.equals(desc.getTableName());
   }
 
-  /**
-   * Loads all of the permission grants stored in a region of the {@code _acl_} table.
-   * @param aclRegion the acl region
-   * @return a map of the permissions for this table.
-   * @throws IOException if an error occurs
-   */
-  static Map<byte[], ListMultimap<String, UserPermission>> loadAll(Region aclRegion)
-    throws IOException {
-    if (!isAclRegion(aclRegion)) {
-      throw new IOException("Can only load permissions from " + ACL_TABLE_NAME);
-    }
-
-    Map<byte[], ListMultimap<String, UserPermission>> allPerms =
-      new TreeMap<>(Bytes.BYTES_RAWCOMPARATOR);
-    // do a full scan of _acl_ table
-    Scan scan = new Scan().addFamily(ACL_LIST_FAMILY);
-    try (InternalScanner scanner = aclRegion.getScanner(scan);) {
-      while (true) {
-        List<Cell> row = new ArrayList<>();
-        boolean hasNext = scanner.next(row);
-        ListMultimap<String, UserPermission> perms = ArrayListMultimap.create();
-        byte[] entry = null;
-        for (Cell kv : row) {
-          if (entry == null) {
-            entry = CellUtil.cloneRow(kv);
-          }
-          UserPermission userPerm =
-            parseUserPermission(entry, CellUtil.cloneQualifier(kv), CellUtil.cloneValue(kv));
-          if (userPerm != null) {
-            perms.put(userPerm.getUser(), userPerm);
-          }
-        }
-        if (entry != null) {
-          allPerms.put(entry, perms);
-        }
-        if (!hasNext) {
-          break;
-        }
-      }
-    }
-
-    return allPerms;
-  }
-
-  /**
-   * Load all permissions from the region server holding {@code _acl_}, primarily intended for
-   * testing purposes.
-   */
-  @RestrictedApi(explanation = "Should only be called in tests", link = "",
-      allowedOnPath = ".*/src/test/.*")
-  static Map<byte[], ListMultimap<String, UserPermission>> loadAll(Connection conn)
-    throws IOException {
-    Map<byte[], ListMultimap<String, UserPermission>> allPerms =
-      new TreeMap<>(Bytes.BYTES_RAWCOMPARATOR);
-
-    // do a full scan of _acl_, filtering on only first table region rows
+  public static void loadAll(Connection conn,
+    BiConsumer<byte[], List<Pair<UserPermission, Long>>> loader) throws IOException {
     Scan scan = new Scan();
     scan.addFamily(ACL_LIST_FAMILY);
     try (Table table = conn.getTable(ACL_TABLE_NAME);
       ResultScanner scanner = table.getScanner(scan)) {
-      while (true) {
+      List<Pair<UserPermission, Long>> userPerms = new ArrayList<>();
+      for (;;) {
         Result result = scanner.next();
         if (result == null) {
           break;
         }
         byte[] entryName = result.getRow();
-        ListMultimap<String, UserPermission> perms = ArrayListMultimap.create();
-        result.getFamilyMap(ACL_LIST_FAMILY).forEach((qual, actionCodes) -> {
-          UserPermission userPerm = parseUserPermission(entryName, qual, actionCodes);
+        userPerms.clear();
+        result.getMap().get(ACL_LIST_FAMILY).forEach((qual, ts2ActionCodes) -> {
+          Map.Entry<Long, byte[]> latestTsAndActionCodes = ts2ActionCodes.firstEntry();
+          UserPermission userPerm =
+            parseUserPermission(entryName, qual, latestTsAndActionCodes.getValue());
           if (userPerm != null) {
-            perms.put(userPerm.getUser(), userPerm);
+            userPerms.add(Pair.newPair(userPerm, latestTsAndActionCodes.getKey()));
           } else {
             // Malformed/empty ACL cell; skip to avoid NPE and continue scanning.
             LOG.warn("Skipping malformed ACL entry for row={} qualifier={}",
               Bytes.toStringBinary(entryName), Bytes.toStringBinary(qual));
           }
         });
-        allPerms.put(entryName, perms);
+        if (!userPerms.isEmpty()) {
+          loader.accept(entryName, userPerms);
+        }
       }
     }
-
-    return allPerms;
   }
 
   /**
@@ -572,7 +680,6 @@ public final class PermissionStorage {
     try (Table aclTable = conn.getTable(ACL_TABLE_NAME)) {
       Result result = aclTable.get(get);
       if (!result.isEmpty()) {
-
         result.getFamilyMap(ACL_LIST_FAMILY).forEach((qual, actionCodes) -> {
           if (ArrayUtils.isEmpty(actionCodes)) {
             // Malformed/empty ACL cell; skip to avoid NPE
