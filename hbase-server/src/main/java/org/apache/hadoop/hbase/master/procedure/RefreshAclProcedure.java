@@ -172,7 +172,7 @@ public class RefreshAclProcedure extends StateMachineProcedure<MasterProcedureEn
         return Flow.HAS_MORE_STATE;
       }
       case REFRESH_ACL_SNAPSHOT: {
-        env.getMasterServices().getAclManager().applyEntryUpdates(aclUpdates, ts);
+        env.getMasterServices().getAclManager().applyEntryUpdates(aclUpdates);
         // TODO:
         setNextState(RefreshAclState.REFRESH_ACL_DISPATCH);
         return Flow.HAS_MORE_STATE;

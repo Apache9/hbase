@@ -17,15 +17,14 @@
  */
 package org.apache.hadoop.hbase.security.access;
 
-import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.executor.EventType;
 import org.apache.hadoop.hbase.procedure2.BaseRSProcedureCallable;
 import org.apache.yetus.audience.InterfaceAudience;
 
 import org.apache.hbase.thirdparty.com.google.protobuf.InvalidProtocolBufferException;
 
-import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.AclEntryUpdate;
 import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.RefreshAclRemoteStateData;
 
 /**
@@ -37,7 +36,6 @@ import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.R
 public class RefreshAclRemoteCallable extends BaseRSProcedureCallable {
 
   private List<AclSnapshot.EntryUpdate> updates;
-  private long ts;
 
   @Override
   protected byte[] doCall() throws Exception {
@@ -46,22 +44,15 @@ public class RefreshAclRemoteCallable extends BaseRSProcedureCallable {
       // authorization disabled on this server: it keeps no ACL snapshot
       return null;
     }
-    store.applyUpdates(ts, updates);
+    store.applyUpdates(updates);
     return null;
   }
 
   @Override
   protected void initParameter(byte[] parameter) throws InvalidProtocolBufferException {
     RefreshAclRemoteStateData data = RefreshAclRemoteStateData.parseFrom(parameter);
-    ts = data.getTs();
-    updates = new ArrayList<>(data.getUpdatesCount());
-    for (AclEntryUpdate update : data.getUpdatesList()) {
-      byte[] entry = update.getEntry().toByteArray();
-      updates.add(update.getDeleted()
-        ? AclSnapshot.EntryUpdate.deleted(entry)
-        : AclSnapshot.EntryUpdate.replace(entry,
-          AccessControlUtil.toUserPermission(update.getPerms())));
-    }
+    updates = data.getUpdatesList().stream().map(AclSnapshot.EntryUpdate::fromProto)
+      .collect(Collectors.toList());
   }
 
   @Override

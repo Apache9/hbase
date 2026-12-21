@@ -19,7 +19,6 @@ package org.apache.hadoop.hbase.security.access;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -27,15 +26,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.TableName;
-import org.apache.hadoop.hbase.TableNotFoundException;
 import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.master.MasterServices;
 import org.apache.hadoop.hbase.master.procedure.ProcedurePrepareLatch;
 import org.apache.hadoop.hbase.master.procedure.RefreshAclProcedure;
-import org.apache.hadoop.hbase.security.Superusers;
-import org.apache.hadoop.hbase.security.User;
 import org.apache.hadoop.hbase.security.access.AclSnapshot.EntryUpdate;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
@@ -44,11 +41,8 @@ import org.apache.yetus.audience.InterfaceAudience;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.hbase.thirdparty.com.google.common.collect.ListMultimap;
 import org.apache.hbase.thirdparty.com.google.protobuf.ByteString;
 
-import org.apache.hadoop.hbase.shaded.protobuf.generated.AccessControlProtos.Permission.Type;
-import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.AclEntryUpdate;
 import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.AclOp;
 
 /**
@@ -87,9 +81,6 @@ public class AclManager implements AclView {
   private final Configuration conf;
   private final MasterServices masterServices;
 
-  /** Guards the write path; see the class javadoc. */
-  private final Object writeLock = new Object();
-
   /** The master's current ACL snapshot; replaced as a whole on every change. */
   private volatile AclSnapshot snapshot = AclSnapshot.empty();
 
@@ -98,6 +89,8 @@ public class AclManager implements AclView {
 
   /** The wait of a delete procedure for the cleanup it requested, by the id of that procedure. */
   private final Map<Long, CompletableFuture<Void>> cleanupWaits = new HashMap<>();
+
+  private final AtomicLong nextTs = new AtomicLong(EnvironmentEdgeManager.currentTime());
 
   /**
    * Whether a {@link RefreshAclProcedure} exists and has not completed yet. Only one runs at a
@@ -231,24 +224,15 @@ public class AclManager implements AclView {
    */
   public void initialize() throws IOException {
     if (!AccessChecker.isAuthorizationSupported(conf)) {
-      // the flag only turns the checks off (HBASE-13275): no snapshot to load, no region server
-      // stores to push to, the writes below still record into hbase:acl and just need a clock
-      snapshot = snapshot.withTs(EnvironmentEdgeManager.currentTime());
       return;
     }
-    PermissionStorage.AclTableContent content;
-    synchronized (writeLock) {
-      try {
-        content = PermissionStorage.loadAllSnapshot(masterServices.getConnection());
-      } catch (TableNotFoundException e) {
-        // a fresh cluster: the acl table is created later by the AccessController postStartMaster
-        // hook
-        content = new PermissionStorage.AclTableContent(Collections.emptyMap(), 0L);
-      }
-      long seed = Math.max(EnvironmentEdgeManager.currentTime(), content.getMaxTimestamp() + 1);
-      snapshot = AclSnapshot.of(content.getPermissions(), seed);
-      LOG.info("AclManager initialized, timestamps start at {}", seed);
-    }
+    List<AclSnapshot.EntryUpdate> updates =
+      PermissionStorage.loadAll(masterServices.getConnection());
+    snapshot.applyEntryUpdates(updates);
+    long seed = updates.stream().mapToLong(AclSnapshot.EntryUpdate::getTs).max()
+      .orElseGet(EnvironmentEdgeManager::currentTime);
+    nextTs.set(seed);
+    LOG.info("AclManager initialized, timestamps start at {}", seed);
   }
 
   /**
@@ -257,13 +241,13 @@ public class AclManager implements AclView {
    * snapshot; callers hold the write lock.
    */
   long nextTimestamp() {
-    long ts = Math.max(EnvironmentEdgeManager.currentTime(), snapshot.getTs() + 1);
-    snapshot = snapshot.withTs(ts);
-    return ts;
-  }
-
-  public long getLastTimestamp() {
-    return current().getTs();
+    for (;;) {
+      long current = nextTs.get();
+      long next = Math.max(EnvironmentEdgeManager.currentTime(), current + 1);
+      if (nextTs.compareAndSet(current, next)) {
+        return next;
+      }
+    }
   }
 
   /**
@@ -273,11 +257,6 @@ public class AclManager implements AclView {
    */
   public CompletableFuture<Long> grant(UserPermission userPermission,
     boolean mergeExistingPermissions, ProcedurePrepareLatch syncLatch) {
-    // rejected here because a write that can never land must not enter a procedure that retries
-    // its writes until they do
-    if (!hasActions(userPermission)) {
-      throw new IllegalArgumentException("No actions associated with " + userPermission.getUser());
-    }
     return enqueue(PendingOp.grant(userPermission, mergeExistingPermissions, syncLatch));
   }
 
@@ -437,156 +416,7 @@ public class AclManager implements AclView {
     return Pair.newPair(mutations, updates);
   }
 
-  public void applyEntryUpdates(List<EntryUpdate> updates, long ts) {
-    snapshot = snapshot.applyEntryUpdates(updates, ts);
-  }
-
-  private static byte[] entryKey(PendingOp op) {
-    switch (op.type) {
-      case REMOVE_TABLE:
-      case REMOVE_FAMILIES:
-        return op.table.getName();
-      case REMOVE_NAMESPACE:
-        return Bytes.toBytes(PermissionStorage.toNamespaceEntry(op.namespace));
-      default:
-        return PermissionStorage.userPermissionRowKey(op.userPermission.getPermission());
-    }
-  }
-
-  /**
-   * The action set {@link PendingOp#resolveTo} lands on for the change, against the entry state.
-   */
-  private static Permission.Action[] resolveActions(PendingOp op,
-    ListMultimap<String, UserPermission> state) {
-    Permission.Action[] current = null;
-    for (UserPermission held : state.values()) {
-      if (op.userPermission.equalsExceptActions(held)) {
-        current = held.getPermission().getActions();
-        break;
-      }
-    }
-    Set<Permission.Action> resolved = new TreeSet<>();
-    if (current != null) {
-      resolved.addAll(Arrays.asList(current));
-    }
-    if (op.type == AclOp.Type.GRANT) {
-      // merged: what the entry holds for the user plus the granted actions
-      resolved.addAll(Arrays.asList(op.userPermission.getPermission().getActions()));
-    } else {
-      // what remains of the user's permission once the revoked actions are dropped
-      resolved.removeAll(Arrays.asList(op.userPermission.getPermission().getActions()));
-    }
-    return resolved.toArray(new Permission.Action[0]);
-  }
-
-  /** Records what the change writes into the entry state, so changes queued behind it see it. */
-  private static void applyToState(PendingOp op, ListMultimap<String, UserPermission> state) {
-    switch (op.type) {
-      case REMOVE_TABLE:
-      case REMOVE_NAMESPACE:
-        state.clear();
-        return;
-      default:
-        break;
-    }
-    // the change writes one cell of the entry: what it held for the same user and scope is
-    // replaced by the value of the write
-    for (Map.Entry<String, UserPermission> held : new ArrayList<>(state.entries())) {
-      if (op.userPermission.equalsExceptActions(held.getValue())) {
-        state.remove(held.getKey(), held.getValue());
-      }
-    }
-    if (op.type == AclOp.Type.GRANT || hasActions(op.userPermission)) {
-      state.put(op.userPermission.getUser(), op.userPermission);
-    }
-  }
-
-  private static boolean hasActions(UserPermission userPermission) {
-    return userPermission.getPermission().getActions() != null
-      && userPermission.getPermission().getActions().length > 0;
-  }
-
-  private static boolean isCleanupOp(PendingOp op) {
-    return op.type == AclOp.Type.REMOVE_TABLE || op.type == AclOp.Type.REMOVE_NAMESPACE;
-  }
-
-  /**
-   * The {@code getUserPermissions} RPC query: collects the permissions of the requested scope,
-   * including the superusers for an unfiltered global query (they are not stored in the acl table).
-   */
-  public List<UserPermission> getUserPermissions(Type permissionType, TableName table,
-    String namespace, byte[] cf, byte[] cq, String userName) throws IOException {
-    if (permissionType == Type.Table) {
-      boolean filter = (cf != null || userName != null) ? true : false;
-      return getUserTablePermissions(table, cf, cq, userName, filter);
-    }
-    if (permissionType == Type.Namespace) {
-      return getUserNamespacePermissions(namespace, userName, userName != null ? true : false);
-    }
-    List<UserPermission> perms = getUserPermissions(userName, userName != null ? true : false);
-    // Skip super users when filter user is specified
-    if (userName == null) {
-      // Adding superusers explicitly to the result set as PermissionStorage do not store
-      // them. Also using acl as table name to be inline with the results of global admin and
-      // will help in avoiding any leakage of information about being superusers.
-      for (String user : Superusers.getSuperUsers()) {
-        perms.add(new UserPermission(user,
-          Permission.newBuilder().withActions(Permission.Action.values()).build()));
-      }
-    }
-    return perms;
-  }
-
-  public List<UserPermission> getUserTablePermissions(TableName table, byte[] cf, byte[] cq,
-    String userName, boolean filter) throws IOException {
-    return PermissionStorage.getUserTablePermissions(masterServices.getConnection(), table, cf, cq,
-      userName, filter);
-  }
-
-  public List<UserPermission> getUserNamespacePermissions(String namespace, String userName,
-    boolean filter) throws IOException {
-    return PermissionStorage.getUserNamespacePermissions(masterServices.getConnection(), namespace,
-      userName, filter);
-  }
-
-  public List<UserPermission> getUserPermissions(String userName, boolean filter)
-    throws IOException {
-    return PermissionStorage.getUserPermissions(masterServices.getConnection(), null, null, null,
-      userName, filter);
-  }
-
-  /**
-   * Checks the given permissions of the given user against the authorization cache.
-   * @param caller   the request user
-   * @param userName the user to check, when different from the caller the caller needs the
-   *                 permission to check another user
-   */
-  public List<Boolean> hasUserPermissions(User caller, String userName,
-    List<Permission> permissions) throws IOException {
-    if (!caller.getShortName().equals(userName)) {
-      List<String> groups = AccessChecker.getUserGroups(userName);
-      caller = new AccessChecker.InputUser(userName, groups.toArray(new String[groups.size()]));
-    }
-    List<Boolean> results = new ArrayList<>(permissions.size());
-    AccessChecker accessChecker = masterServices.getAccessChecker();
-    if (accessChecker != null) {
-      for (Permission permission : permissions) {
-        results.add(accessChecker.hasUserPermission(caller, "hasUserPermissions", permission));
-      }
-    } else {
-      for (int i = 0; i < permissions.size(); i++) {
-        results.add(true);
-      }
-    }
-    return results;
-  }
-
-  private static AclEntryUpdate toProto(AclSnapshot.EntryUpdate update) {
-    AclEntryUpdate.Builder builder = AclEntryUpdate.newBuilder()
-      .setEntry(ByteString.copyFrom(update.getEntry())).setDeleted(update.isDeleted());
-    if (!update.isDeleted()) {
-      builder.setPerms(AccessControlUtil.toUserTablePermissions(update.getPermissions()));
-    }
-    return builder.build();
+  public void applyEntryUpdates(List<EntryUpdate> updates) {
+    snapshot = snapshot.applyEntryUpdates(updates);
   }
 }

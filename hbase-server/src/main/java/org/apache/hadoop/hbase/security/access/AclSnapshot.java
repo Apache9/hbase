@@ -17,24 +17,22 @@
  */
 package org.apache.hadoop.hbase.security.access;
 
-import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.TableName;
-import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.Pair;
 import org.apache.yetus.audience.InterfaceAudience;
 
-import org.apache.hbase.thirdparty.com.google.common.collect.ArrayListMultimap;
 import org.apache.hbase.thirdparty.com.google.common.collect.ImmutableMap;
-import org.apache.hbase.thirdparty.com.google.common.collect.ImmutableSet;
-import org.apache.hbase.thirdparty.com.google.common.collect.ListMultimap;
+import org.apache.hbase.thirdparty.com.google.protobuf.ByteString;
+
+import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.AclEntryUpdate;
 
 /**
  * An immutable ACL snapshot: the materialized permission state of the global, namespace and table
@@ -104,6 +102,26 @@ public final class AclSnapshot {
 
     public boolean isDeleted() {
       return deleted;
+    }
+
+    public long getTs() {
+      return ts;
+    }
+
+    public AclEntryUpdate toProto() {
+      AclEntryUpdate.Builder builder = AclEntryUpdate.newBuilder()
+        .setEntry(ByteString.copyFrom(entry)).setDeleted(deleted).setTimestamp(ts);
+      for (UserPermission userPerm : userPerms) {
+        builder.addPerms(ShadedAccessControlUtil.toUserPermission(userPerm));
+      }
+      return builder.build();
+    }
+
+    public static EntryUpdate fromProto(AclEntryUpdate proto) {
+      List<UserPermission> userPerms = proto.getPermsList().stream()
+        .map(ShadedAccessControlUtil::toUserPermission).collect(Collectors.toList());
+      return new EntryUpdate(proto.getEntry().toByteArray(), userPerms, proto.getDeleted(),
+        proto.getTimestamp());
     }
   }
 
@@ -376,104 +394,41 @@ public final class AclSnapshot {
       toImmutableTableCache(table));
   }
 
-  private static <T> void loadGlobalOrNamespace(ImmutableMap.Builder<String, Pair<T, Long>> builder,
-    List<Pair<UserPermission, Long>> userPermAndTses) {
-    userPermAndTses.forEach(userPermAndTs -> builder.put(userPermAndTs.getFirst().getUser(),
-      Pair.newPair((T) userPermAndTs.getFirst().getPermission(), userPermAndTs.getSecond())));
-  }
-
-  public static AclSnapshot initialize(Connection conn) throws IOException {
-    ImmutableMap.Builder<String, Pair<GlobalPermission, Long>> globalBuilder =
-      ImmutableMap.builder();
-    ImmutableMap.Builder<String, Map<String, Pair<NamespacePermission, Long>>> nsBuilder =
-      ImmutableMap.builder();
-    ImmutableMap.Builder<TableName, Map<String, Map<TablePermission, Long>>> tableBuilder =
-      ImmutableMap.builder();
-    PermissionStorage.loadAll(conn, (entryName, userPermAndTses) -> {
-      if (PermissionStorage.isGlobalEntry(entryName)) {
-        loadGlobalOrNamespace(globalBuilder, userPermAndTses);
-      } else if (PermissionStorage.isNamespaceEntry(entryName)) {
-        ImmutableMap.Builder<String, Pair<NamespacePermission, Long>> builder =
-          ImmutableMap.builder();
-        loadGlobalOrNamespace(builder, userPermAndTses);
-        nsBuilder.put(Bytes.toString(PermissionStorage.fromNamespaceEntry(entryName)),
-          builder.build());
-      } else {
-        // TODO:
-      }
-    });
-    return new AclSnapshot(globalBuilder.build(), nsBuilder.build(), tableBuilder.build());
+  private static <T> T getOrNull(Map<String, Pair<T, Long>> map, String key) {
+    Pair<T, Long> pair = map.get(key);
+    return pair != null ? pair.getFirst() : null;
   }
 
   /**
-   * The snapshot of a full {@code hbase:acl} content, the base a full change set replaces to: the
-   * content is applied as entry replacements on the empty snapshot.
-   * @param aclTableContent entry name to its permissions, see
-   *                        {@link PermissionStorage#loadAllSnapshot}
-   * @param ts              the timestamp of the new snapshot, see {@link #getTs()}
+   * Global-scope permission of the given user or group name.
+   * @return the permission, or {@code null} when the user or group has no global grant
    */
-  public static AclSnapshot of(Map<byte[], ListMultimap<String, UserPermission>> aclTableContent,
-    long ts) {
-    List<EntryUpdate> updates = new ArrayList<>(aclTableContent.size());
-    for (Map.Entry<byte[], ListMultimap<String, UserPermission>> e : aclTableContent.entrySet()) {
-      updates.add(EntryUpdate.replace(e.getKey(), e.getValue()));
-    }
-    return empty().applyEntryUpdates(updates, ts);
-  }
-
-  /** Entry name to its permissions, the immutable replacement of one scope. */
-  private static <T extends Permission> Map<String, Set<T>>
-    toPermissionSet(ListMultimap<String, T> perms) {
-    ImmutableMap.Builder<String, Set<T>> builder = ImmutableMap.builder();
-    for (String name : perms.keySet()) {
-      builder.put(name, ImmutableSet.copyOf(perms.get(name)));
-    }
-    return builder.build();
-  }
-
-  private static <T extends Permission> ListMultimap<String, T>
-    toPermissions(ListMultimap<String, UserPermission> userPerms) {
-    ListMultimap<String, T> perms = ArrayListMultimap.create();
-    for (Map.Entry<String, UserPermission> e : userPerms.entries()) {
-      @SuppressWarnings("unchecked")
-      T perm = (T) e.getValue().getPermission();
-      perms.put(e.getKey(), perm);
-    }
-    return perms;
-  }
-
-  private static GlobalPermission toGlobalPermission(Permission permission) {
-    if (permission instanceof GlobalPermission) {
-      return (GlobalPermission) permission;
-    }
-    return new GlobalPermission(permission.getActions());
+  public GlobalPermission getGlobalPermission(String userOrGroup) {
+    return getOrNull(globalCache, userOrGroup);
   }
 
   /**
-   * Global-scope permission of the given user or group entry name.
-   * @return the permission, or {@code null} when the entry has no global grant
+   * Namespace-scope permissions of the given user or group name.
+   * @return the permissions, empty when the user or group has no namespace grant
    */
-  public GlobalPermission getGlobalPermission(String entryName) {
-    return globalCache.get(entryName);
+  public NamespacePermission getNamespacePermissions(String namespace, String userOrGroup) {
+    Map<String, Pair<NamespacePermission, Long>> nsPerms = namespaceCache.get(namespace);
+    if (nsPerms == null) {
+      return null;
+    }
+    return getOrNull(nsPerms, userOrGroup);
   }
 
   /**
-   * Namespace-scope permissions of the given user or group entry name.
-   * @return the permissions, empty when the entry has no namespace grant
+   * Table-scope permissions of the given user or group name.
+   * @return the permissions, empty when the user or group has no table grant
    */
-  public Set<NamespacePermission> getNamespacePermissions(String namespace, String entryName) {
-    Map<String, Set<NamespacePermission>> perms = namespaceCache.get(namespace);
-    Set<NamespacePermission> entryPerms = perms != null ? perms.get(entryName) : null;
-    return entryPerms != null ? entryPerms : Collections.emptySet();
-  }
-
-  /**
-   * Table-scope permissions of the given user or group entry name.
-   * @return the permissions, empty when the entry has no table grant
-   */
-  public Set<TablePermission> getTablePermissions(TableName table, String entryName) {
-    Map<String, Set<TablePermission>> perms = tableCache.get(table);
-    Set<TablePermission> entryPerms = perms != null ? perms.get(entryName) : null;
-    return entryPerms != null ? entryPerms : Collections.emptySet();
+  public Set<TablePermission> getTablePermissions(TableName table, String userOrGroup) {
+    Map<String, Map<TablePermission, Long>> tablePerms = tableCache.get(table);
+    if (tablePerms == null) {
+      return Collections.emptySet();
+    }
+    Map<TablePermission, Long> perms = tablePerms.get(userOrGroup);
+    return perms != null ? perms.keySet() : Collections.emptySet();
   }
 }

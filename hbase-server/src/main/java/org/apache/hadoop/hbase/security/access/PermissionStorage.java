@@ -30,7 +30,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -605,8 +604,8 @@ public final class PermissionStorage {
     return ACL_TABLE_NAME.equals(desc.getTableName());
   }
 
-  public static void loadAll(Connection conn,
-    BiConsumer<byte[], List<Pair<UserPermission, Long>>> loader) throws IOException {
+  public static List<AclSnapshot.EntryUpdate> loadAll(Connection conn) throws IOException {
+    List<AclSnapshot.EntryUpdate> updates = new ArrayList<>();
     Scan scan = new Scan();
     scan.addFamily(ACL_LIST_FAMILY);
     try (Table table = conn.getTable(ACL_TABLE_NAME);
@@ -624,18 +623,17 @@ public final class PermissionStorage {
           UserPermission userPerm =
             parseUserPermission(entryName, qual, latestTsAndActionCodes.getValue());
           if (userPerm != null) {
-            userPerms.add(Pair.newPair(userPerm, latestTsAndActionCodes.getKey()));
+            updates.add(AclSnapshot.EntryUpdate.update(entryName, userPerm,
+              latestTsAndActionCodes.getKey().longValue()));
           } else {
             // Malformed/empty ACL cell; skip to avoid NPE and continue scanning.
             LOG.warn("Skipping malformed ACL entry for row={} qualifier={}",
               Bytes.toStringBinary(entryName), Bytes.toStringBinary(qual));
           }
         });
-        if (!userPerms.isEmpty()) {
-          loader.accept(entryName, userPerms);
-        }
       }
     }
+    return updates;
   }
 
   /**

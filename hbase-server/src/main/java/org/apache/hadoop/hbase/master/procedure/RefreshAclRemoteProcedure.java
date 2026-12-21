@@ -18,11 +18,14 @@
 package org.apache.hadoop.hbase.master.procedure;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.ServerName;
 import org.apache.hadoop.hbase.procedure2.ProcedureStateSerializer;
 import org.apache.hadoop.hbase.procedure2.RemoteProcedureDispatcher;
-import org.apache.hadoop.hbase.security.access.AclChangeSet;
+import org.apache.hadoop.hbase.security.access.AclSnapshot;
 import org.apache.hadoop.hbase.security.access.RefreshAclRemoteCallable;
 import org.apache.hadoop.hbase.util.ForeignExceptionUtil;
 import org.apache.yetus.audience.InterfaceAudience;
@@ -31,7 +34,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil;
 import org.apache.hadoop.hbase.shaded.protobuf.generated.ErrorHandlingProtos;
-import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.RefreshAclRemoteStateData;
+import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.*;
 
 /**
  * Delivers one ACL change set to one region server, as a child task of {@link RefreshAclProcedure}.
@@ -45,14 +48,14 @@ public class RefreshAclRemoteProcedure extends ServerRemoteProcedure
 
   private static final Logger LOG = LoggerFactory.getLogger(RefreshAclRemoteProcedure.class);
 
-  private AclChangeSet changeSet;
+  private List<AclSnapshot.EntryUpdate> updates = Collections.emptyList();
 
   public RefreshAclRemoteProcedure() {
   }
 
-  public RefreshAclRemoteProcedure(ServerName serverName, AclChangeSet changeSet) {
+  public RefreshAclRemoteProcedure(ServerName serverName, List<AclSnapshot.EntryUpdate> updates) {
     this.targetServer = serverName;
-    this.changeSet = changeSet;
+    this.updates = updates;
   }
 
   @Override
@@ -66,9 +69,11 @@ public class RefreshAclRemoteProcedure extends ServerRemoteProcedure
 
   @Override
   protected void serializeStateData(ProcedureStateSerializer serializer) throws IOException {
-    RefreshAclRemoteStateData.Builder builder = RefreshAclRemoteStateData.newBuilder();
-    builder.setTargetServer(ProtobufUtil.toServerName(targetServer)).setTs(changeSet.getTs())
-      .setState(state).addAllUpdates(changeSet.getUpdates());
+    RefreshAclRemoteStateData.Builder builder = RefreshAclRemoteStateData.newBuilder()
+      .setTargetServer(ProtobufUtil.toServerName(targetServer)).setState(state);
+    for (AclSnapshot.EntryUpdate update : updates) {
+      builder.addUpdates(update.toProto());
+    }
     if (this.remoteError != null) {
       ErrorHandlingProtos.ForeignExceptionMessage fem =
         ForeignExceptionUtil.toProtoForeignException(remoteError);
@@ -81,7 +86,8 @@ public class RefreshAclRemoteProcedure extends ServerRemoteProcedure
   protected void deserializeStateData(ProcedureStateSerializer serializer) throws IOException {
     RefreshAclRemoteStateData data = serializer.deserialize(RefreshAclRemoteStateData.class);
     targetServer = ProtobufUtil.toServerName(data.getTargetServer());
-    changeSet = new AclChangeSet(data.getUpdatesList(), data.getTs());
+    updates = data.getUpdatesList().stream().map(AclSnapshot.EntryUpdate::fromProto)
+      .collect(Collectors.toList());
     state = data.getState();
     if (data.hasError()) {
       this.remoteError = ForeignExceptionUtil.toException(data.getError());
@@ -92,6 +98,10 @@ public class RefreshAclRemoteProcedure extends ServerRemoteProcedure
   public Optional<RemoteProcedureDispatcher.RemoteOperation>
     remoteCallBuild(MasterProcedureEnv masterProcedureEnv, ServerName remote) {
     assert targetServer.equals(remote);
+    RefreshAclRemoteParameter.Builder builder = RefreshAclRemoteParameter.newBuilder();
+    for (AclSnapshot.EntryUpdate update : updates) {
+      builder.addUpdates(update.toProto());
+    }
     return Optional.of(
       new RSProcedureDispatcher.ServerOperation(this, getProcId(), RefreshAclRemoteCallable.class,
         RefreshAclRemoteStateData.newBuilder().setTargetServer(ProtobufUtil.toServerName(remote))

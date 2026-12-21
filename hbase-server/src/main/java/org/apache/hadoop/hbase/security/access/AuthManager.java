@@ -128,14 +128,9 @@ public final class AuthManager {
     return false;
   }
 
-  private boolean authorizeNamespace(Set<NamespacePermission> permissions, String namespace,
+  private boolean authorizeNamespace(NamespacePermission permissions, String namespace,
     Permission.Action action) {
-    for (NamespacePermission permission : permissions) {
-      if (permission.implies(namespace, action)) {
-        return true;
-      }
-    }
-    return false;
+    return permissions != null ? permissions.implies(namespace, action) : false;
   }
 
   /**

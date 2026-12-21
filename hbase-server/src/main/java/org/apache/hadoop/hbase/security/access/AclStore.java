@@ -19,13 +19,11 @@ package org.apache.hadoop.hbase.security.access;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.util.Collections;
 import java.util.List;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.ChoreService;
 import org.apache.hadoop.hbase.ScheduledChore;
 import org.apache.hadoop.hbase.Stoppable;
-import org.apache.hadoop.hbase.TableNotFoundException;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.util.RetryCounter;
@@ -115,7 +113,7 @@ public final class AclStore implements Closeable, AclView {
       try {
         reloadFromTable();
         onLoaded.run();
-        LOG.info("ACL snapshot loaded, applied timestamp {}", getAppliedTimestamp());
+        LOG.info("ACL snapshot loaded");
         return;
       } catch (IOException e) {
         long sleepTime = retry.getBackoffTimeAndIncrementAttempts();
@@ -136,22 +134,12 @@ public final class AclStore implements Closeable, AclView {
     choreService.scheduleChore(reloadChore);
   }
 
-  /** Timestamp of the newest change applied to the current snapshot. */
-  public long getAppliedTimestamp() {
-    return snapshot.getTs();
-  }
-
   /**
    * Applies a batch of incremental entry updates pushed by the master. Dropped when not newer than
    * the current snapshot, see the class javadoc. Does not block authorization checks.
    */
-  public synchronized void applyUpdates(long ts, List<AclSnapshot.EntryUpdate> updates) {
-    AclSnapshot current = snapshot;
-    if (ts <= current.getTs()) {
-      LOG.debug("Dropping stale ACL update batch: ts={}, applied={}", ts, current.getTs());
-      return;
-    }
-    snapshot = current.applyEntryUpdates(updates, ts);
+  public synchronized void applyUpdates(List<AclSnapshot.EntryUpdate> updates) {
+    snapshot = snapshot.applyEntryUpdates(updates);
   }
 
   /**
@@ -160,14 +148,8 @@ public final class AclStore implements Closeable, AclView {
    * table (fresh cluster) is loaded as empty content.
    */
   public synchronized void reloadFromTable() throws IOException {
-    PermissionStorage.AclTableContent content;
-    try {
-      content = PermissionStorage.loadAllSnapshot(getConnection());
-    } catch (TableNotFoundException e) {
-      content = new PermissionStorage.AclTableContent(Collections.emptyMap(), 0L);
-    }
-    snapshot = AclSnapshot.of(content.getPermissions(),
-      Math.max(snapshot.getTs(), content.getMaxTimestamp()));
+    List<AclSnapshot.EntryUpdate> updates = PermissionStorage.loadAll(getConnection());
+    snapshot = snapshot.applyEntryUpdates(updates);
   }
 
   private synchronized Connection getConnection() throws IOException {
