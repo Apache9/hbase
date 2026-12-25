@@ -102,11 +102,9 @@ public class RefreshAclRemoteProcedure extends ServerRemoteProcedure
     for (AclSnapshot.EntryUpdate update : updates) {
       builder.addUpdates(update.toProto());
     }
-    return Optional.of(
-      new RSProcedureDispatcher.ServerOperation(this, getProcId(), RefreshAclRemoteCallable.class,
-        RefreshAclRemoteStateData.newBuilder().setTargetServer(ProtobufUtil.toServerName(remote))
-          .setTs(changeSet.getTs()).addAllUpdates(changeSet.getUpdates()).build().toByteArray(),
-        masterProcedureEnv.getMasterServices().getMasterActiveTime()));
+    return Optional.of(new RSProcedureDispatcher.ServerOperation(this, getProcId(),
+      RefreshAclRemoteCallable.class, builder.build().toByteArray(),
+      masterProcedureEnv.getMasterServices().getMasterActiveTime()));
   }
 
   @Override

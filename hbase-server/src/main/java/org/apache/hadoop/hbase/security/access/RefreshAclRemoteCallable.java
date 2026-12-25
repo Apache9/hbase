@@ -25,7 +25,7 @@ import org.apache.yetus.audience.InterfaceAudience;
 
 import org.apache.hbase.thirdparty.com.google.protobuf.InvalidProtocolBufferException;
 
-import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.RefreshAclRemoteStateData;
+import org.apache.hadoop.hbase.shaded.protobuf.generated.MasterProcedureProtos.RefreshAclRemoteParameter;
 
 /**
  * Applies one ACL change set pushed by the master to the local {@link AclStore} (timestamp
@@ -50,7 +50,7 @@ public class RefreshAclRemoteCallable extends BaseRSProcedureCallable {
 
   @Override
   protected void initParameter(byte[] parameter) throws InvalidProtocolBufferException {
-    RefreshAclRemoteStateData data = RefreshAclRemoteStateData.parseFrom(parameter);
+    RefreshAclRemoteParameter data = RefreshAclRemoteParameter.parseFrom(parameter);
     updates = data.getUpdatesList().stream().map(AclSnapshot.EntryUpdate::fromProto)
       .collect(Collectors.toList());
   }
